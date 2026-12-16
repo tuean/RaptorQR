@@ -173,7 +173,7 @@ pub fn logical_size(index: usize) -> Option<(u32, u32)> {
 /// `RAPTORQR_FAKE_SCREEN=<dir|file>` replays PNG frames instead of grabbing the
 /// screen (debug/demo hook: lets the whole receive path run without a display,
 /// e.g. from the fixtures captured by `scripts/capture_singlefile_frames.mjs`).
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn capture_display(index: usize) -> Option<(Vec<u8>, u32, u32)> {
     if let Some(source) = std::env::var_os("RAPTORQR_FAKE_SCREEN") {
         // The fake screen is a single virtual display.
@@ -188,6 +188,13 @@ pub fn capture_display(index: usize) -> Option<(Vec<u8>, u32, u32)> {
     let w = img.width();
     let h = img.height();
     Some((img.into_raw(), w, h))
+}
+
+/// Capture display `index` as packed RGBA (macOS: ScreenCaptureKit on 14+,
+/// CoreGraphics fallback on 13).
+#[cfg(target_os = "macos")]
+pub fn capture_display(index: usize) -> Option<(Vec<u8>, u32, u32)> {
+    capture_raw(index)?.to_rgba()
 }
 
 /// Capture display `index` through GDI, returning RGBA + physical dimensions.
@@ -282,22 +289,40 @@ impl RawFrame {
         }
         Some((luma, w, h))
     }
+
+    /// Copy to a packed RGBA buffer: strip row padding and swap BGRA → RGBA.
+    #[cfg(target_os = "macos")]
+    fn to_rgba(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = (self.w, self.h);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bytes = self.bytes();
+        let row_bytes = w as usize * 4;
+        if self.stride < row_bytes || bytes.len() < self.stride * (h as usize - 1) + row_bytes {
+            return None;
+        }
+        let mut out = Vec::with_capacity(row_bytes * h as usize);
+        for y in 0..h as usize {
+            let start = out.len();
+            out.extend_from_slice(&bytes[y * self.stride..y * self.stride + row_bytes]);
+            if self.bgra {
+                for px in out[start..].chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+        }
+        Some((out, w, h))
+    }
 }
 
 /// Grab display `index` without converting it.
 ///
-/// `CGWindowListCreateImage` is the fixed cost here (~10–20 ms per grab on this
-/// machine, and it barely shrinks for a smaller rect), so the loop's only real
-/// lever is grabbing less often — which is what the probe cadence does.
+/// On macOS 14+ this goes through ScreenCaptureKit's filtered screenshot (see
+/// `mod sck`): `CGWindowListCreateImage` leaks the `CGRect` dictionary on every
+/// call. It is kept only as the macOS 13 fallback.
 #[cfg(target_os = "macos")]
-#[allow(deprecated)] // CGWindowListCreateImage is deprecated in favour of
-                     // ScreenCaptureKit, which we have not adopted yet.
 pub fn capture_raw(index: usize) -> Option<RawFrame> {
-    use objc2_core_graphics::{
-        CGDataProvider, CGDisplayBounds, CGImage, CGWindowImageOption, CGWindowListCreateImage,
-        CGWindowListOption,
-    };
-
     if std::env::var_os("RAPTORQR_FAKE_SCREEN").is_some() {
         let source = std::env::var_os("RAPTORQR_FAKE_SCREEN")?;
         if index != 0 {
@@ -316,6 +341,25 @@ pub fn capture_raw(index: usize) -> Option<RawFrame> {
     }
 
     let display_id = display_at(index)?.id().ok()?;
+    if sck::available() {
+        return sck::capture(display_id);
+    }
+    legacy_capture(display_id)
+}
+
+/// `CGWindowListCreateImage` fallback, for macOS 13 only.
+///
+/// Every call leaks a `CGRect` → `NSMutableDictionary` inside SkyLight's
+/// `SLWindowListCreateImageProxying` path (~176 B per grab; the receiver's
+/// probe cadence made that ~340 MB over a day of uptime). macOS 14 has
+/// ScreenCaptureKit's filtered screenshot instead — see `mod sck`.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn legacy_capture(display_id: u32) -> Option<RawFrame> {
+    use objc2_core_graphics::{
+        CGDataProvider, CGDisplayBounds, CGImage, CGWindowImageOption, CGWindowListCreateImage,
+        CGWindowListOption,
+    };
     let bounds = CGDisplayBounds(display_id);
     let image = CGWindowListCreateImage(
         bounds,
@@ -343,6 +387,171 @@ pub fn capture_raw(index: usize) -> Option<RawFrame> {
         bgra: true,
         scope: None,
     })
+}
+
+/// ScreenCaptureKit still capture (macOS 14+).
+///
+/// The old `CGWindowListCreateImage` path leaked an `NSMutableDictionary` on
+/// every call; `SCScreenshotManager::captureImageWithFilter_configuration_
+/// completionHandler` does not go through the SLS proxy that builds it.
+///
+/// Do NOT use `captureImageInRect_completionHandler` as the shortcut: on macOS
+/// it keeps every returned CGImage + IOSurface alive for the life of the
+/// process (reported by the cua project after measuring a per-call leak).
+#[cfg(target_os = "macos")]
+mod sck {
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::{AnyThread, Message};
+    use objc2_core_graphics::{CGDataProvider, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGImage};
+    use objc2_foundation::{NSArray, NSError, NSOperatingSystemVersion, NSProcessInfo};
+    use objc2_screen_capture_kit::{
+        SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+        SCWindow,
+    };
+
+    use super::RawFrame;
+
+    /// `SCShareableContent` is an async XPC round-trip that lists every window.
+    /// We only need its SCDisplay list, so it is cached per worker thread.
+    const SHAREABLE_TTL: Duration = Duration::from_secs(10);
+    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+    thread_local! {
+        static DISPLAYS: RefCell<Option<(Instant, Vec<Retained<SCDisplay>>)>> = RefCell::new(None);
+    }
+
+    /// ScreenCaptureKit screenshots exist from macOS 14.0.
+    pub fn available() -> bool {
+        let min = NSOperatingSystemVersion {
+            majorVersion: 14,
+            minorVersion: 0,
+            patchVersion: 0,
+        };
+        let info = NSProcessInfo::processInfo();
+        info.isOperatingSystemAtLeastVersion(min)
+    }
+
+    fn fetch_displays() -> Option<Vec<Retained<SCDisplay>>> {
+        let (tx, rx) = mpsc::channel();
+        let block: RcBlock<dyn Fn(*mut SCShareableContent, *mut NSError)> = RcBlock::new(
+            move |content: *mut SCShareableContent, _error: *mut NSError| {
+                let list = unsafe { content.as_ref() }.map(|content| unsafe {
+                    content
+                        .displays()
+                        .iter()
+                        .map(|display| Message::retain(&*display))
+                        .collect::<Vec<_>>()
+                });
+                let _ = tx.send(list);
+            },
+        );
+        unsafe {
+            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+                false, false, &block,
+            );
+        }
+        rx.recv_timeout(CALLBACK_TIMEOUT)
+            .ok()
+            .flatten()
+            .filter(|list| !list.is_empty())
+    }
+
+    fn display_for(display_id: u32) -> Option<Retained<SCDisplay>> {
+        let hit = DISPLAYS.with(|cell| {
+            cell.borrow().as_ref().and_then(|(at, list)| {
+                if at.elapsed() < SHAREABLE_TTL {
+                    list.iter()
+                        .find(|d| unsafe { d.displayID() } == display_id)
+                        .map(|d| Message::retain(&**d))
+                } else {
+                    None
+                }
+            })
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        let list = fetch_displays()?;
+        let hit = list
+            .iter()
+            .find(|d| unsafe { d.displayID() } == display_id)
+            .map(|d| Message::retain(&**d));
+        DISPLAYS.with(|cell| *cell.borrow_mut() = Some((Instant::now(), list)));
+        hit
+    }
+
+    /// Grab one frame of the display identified by its CoreGraphics id.
+    pub fn capture(display_id: u32) -> Option<RawFrame> {
+        let display = display_for(display_id)?;
+        let no_windows: Retained<NSArray<SCWindow>> = NSArray::new();
+        let filter = unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &no_windows,
+            )
+        };
+        let config = unsafe { SCStreamConfiguration::new() };
+        let w = CGDisplayPixelsWide(display_id);
+        let h = CGDisplayPixelsHigh(display_id);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        unsafe {
+            config.setWidth(w);
+            config.setHeight(h);
+            config.setShowsCursor(false);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let block: RcBlock<dyn Fn(*mut CGImage, *mut NSError)> =
+            RcBlock::new(move |image: *mut CGImage, _error: *mut NSError| {
+                // The CGImage argument is +0 (valid for the duration of the
+                // callback); borrow it and wrap its data provider in the
+                // RawFrame right here.
+                let frame = objc2::rc::autoreleasepool(|_| unsafe { frame_from_image(image) });
+                let _ = tx.send(frame);
+            });
+        unsafe {
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &config,
+                Some(&block),
+            );
+        }
+        rx.recv_timeout(CALLBACK_TIMEOUT).ok().flatten()
+    }
+
+    /// Wrap a CGImage in the same borrowed-`CFData` `RawFrame` used for the
+    /// old CoreGraphics path (BGRA, possibly with padded rows).
+    unsafe fn frame_from_image(image: *mut CGImage) -> Option<RawFrame> {
+        let image = unsafe { image.as_ref() }?;
+        let w = CGImage::width(Some(image)) as u32;
+        let h = CGImage::height(Some(image)) as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let stride = CGImage::bytes_per_row(Some(image));
+        if stride < w as usize * 4 {
+            return None;
+        }
+        let provider = CGImage::data_provider(Some(image));
+        let data = CGDataProvider::data(provider.as_deref())?;
+        Some(RawFrame {
+            provider: Some(data),
+            owned: None,
+            stride,
+            w,
+            h,
+            bgra: true,
+            scope: None,
+        })
+    }
 }
 
 /// Grab display `index` to luma directly (no cached frame kept).
@@ -679,5 +888,31 @@ mod tests {
             scope: None,
         };
         assert_eq!(padded.to_luma().unwrap().0, vec![0; 4]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn to_rgba_strips_padding_and_swaps_channels() {
+        // Two rows of 2 BGRA px, each followed by 4 bytes of padding.
+        let mut bytes = Vec::new();
+        for _ in 0..2 {
+            bytes.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+            bytes.extend_from_slice(&[9, 9, 9, 9]);
+        }
+        let frame = RawFrame {
+            provider: None,
+            owned: Some(bytes),
+            stride: 12,
+            w: 2,
+            h: 2,
+            bgra: true,
+            scope: None,
+        };
+        let (rgba, w, h) = frame.to_rgba().unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&rgba[4..8], &[60, 50, 40, 255]);
+        assert_eq!(&rgba[8..12], &[30, 20, 10, 255]);
     }
 }

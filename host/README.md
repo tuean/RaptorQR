@@ -269,7 +269,12 @@ cargo test --test singlefile_e2e
 ## 已知限制
 
 - 坐标按物理像素;Retina 屏下若发送端按逻辑像素渲染,区域会偏小,可在预览上重新框选。
-- `xcap` 走 macOS 旧版 `CGWindowListCreateImage` API;未来可换 ScreenCaptureKit。
+- macOS 14+ 抓屏走 ScreenCaptureKit 的 `SCScreenshotManager.captureImageWithFilter`
+  (filter = 整块 display,config 宽高 = 物理像素, `showsCursor=false`)。
+  `CGWindowListCreateImage` 每次调用都在 SkyLight 里泄漏一个 `CGRect` 字典
+  (约 176 B,探针 4.7 次/秒 → 一天 340 MB),现在只在 macOS 13 上走旧路径。
+  不要用 `SCScreenshotManager.captureImage(in:)`: 它会把每个 CGImage + IOSurface
+  留到进程退出。`xcap` 仍用于 `display_list()` 的显示器元数据。
 - Windows 端有窗口了(iced + tiny-skia + softbuffer),但**没有系统通知**:收到
   文件/文本只有应用内卡片与列表,不弹 toast(iced 的 `window::latest()` 是
   「返回 Id 的消息」,与本应用的 `Message` 枚举不同型,留到后面再做)。也没有

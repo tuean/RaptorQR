@@ -24,6 +24,20 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 # and converting straight to luma is one pass instead of three.
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
+# ScreenCaptureKit still-frame capture (replaces CGWindowListCreateImage, which
+# leaks a CGRect → NSDictionary on every call — see `capture.rs` `mod sck`).
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "SCScreenshotManager",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSProcessInfo"] }
 
 # Windows: iced with the CPU rasteriser only.
 #
