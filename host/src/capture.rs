@@ -264,6 +264,17 @@ impl RawFrame {
 
     /// Convert to a luma plane (BT.601), one pass over the pixels.
     pub fn to_luma(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let mut luma = Vec::new();
+        let (w, h) = self.to_luma_into(&mut luma)?;
+        Some((luma, w, h))
+    }
+
+    /// Like [`to_luma`](Self::to_luma), but writes into a caller-owned buffer.
+    ///
+    /// The scanner keeps one buffer for the lifetime of the process: a fresh
+    /// ~5 MB plane per probe tick would otherwise leave the allocator holding
+    /// several empty blocks.
+    pub fn to_luma_into(&self, luma: &mut Vec<u8>) -> Option<(u32, u32)> {
         let (w, h) = (self.w, self.h);
         if w == 0 || h == 0 {
             return None;
@@ -274,7 +285,7 @@ impl RawFrame {
             return None;
         }
         let (r_shift, b_shift) = if self.bgra { (16, 0) } else { (0, 16) };
-        let mut luma = vec![0u8; (w as u64 * h as u64) as usize];
+        luma.resize((w as u64 * h as u64) as usize, 0);
         for y in 0..h as usize {
             let src = &bytes[y * self.stride..y * self.stride + row_bytes];
             let dst = &mut luma[y * (w as usize)..(y + 1) * (w as usize)];
@@ -287,7 +298,7 @@ impl RawFrame {
                 *out = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
             }
         }
-        Some((luma, w, h))
+        Some((w, h))
     }
 
     /// Copy to a packed RGBA buffer: strip row padding and swap BGRA → RGBA.
@@ -647,6 +658,19 @@ pub fn capture_raw_scoped(index: usize, scope: Option<ScreenRect>) -> Option<Raw
 
 /// Copy just `rect` out of a luma plane (clamped to the plane bounds).
 pub fn luma_rect(luma: &[u8], w: u32, h: u32, rect: &ScreenRect) -> Option<(Vec<u8>, u32, u32)> {
+    let mut out = Vec::new();
+    let (cw, ch) = luma_rect_into(luma, w, h, rect, &mut out)?;
+    Some((out, cw, ch))
+}
+
+/// Like [`luma_rect`], but writes into a caller-owned buffer.
+pub fn luma_rect_into(
+    luma: &[u8],
+    w: u32,
+    h: u32,
+    rect: &ScreenRect,
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
     let x0 = rect.x.min(w);
     let y0 = rect.y.min(h);
     let x1 = (rect.x + rect.w).min(w);
@@ -656,12 +680,13 @@ pub fn luma_rect(luma: &[u8], w: u32, h: u32, rect: &ScreenRect) -> Option<(Vec<
     }
     let cw = (x1 - x0) as usize;
     let ch = (y1 - y0) as usize;
-    let mut out = Vec::with_capacity(cw * ch);
+    out.clear();
+    out.reserve(cw * ch);
     for y in y0 as usize..y1 as usize {
         let row = &luma[y * w as usize..(y + 1) * w as usize];
         out.extend_from_slice(&row[x0 as usize..x1 as usize]);
     }
-    Some((out, cw as u32, ch as u32))
+    Some((cw as u32, ch as u32))
 }
 
 /// Crop an RGBA buffer to `rect` (clamped to the image bounds).
@@ -750,12 +775,22 @@ pub fn rgba_to_luma_rect(
 /// that fills a usable part of the screen; the full-speed path always decodes at
 /// native resolution.
 pub fn downscale_luma(luma: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let mut out = Vec::new();
+    let (dw, dh) = downscale_luma_into(luma, w, h, &mut out);
+    (out, dw, dh)
+}
+
+/// [`downscale_luma`] into a caller-owned buffer.
+pub fn downscale_luma_into(luma: &[u8], w: u32, h: u32, out: &mut Vec<u8>) -> (u32, u32) {
     if w < 2 || h < 2 {
-        return (luma.to_vec(), w, h);
+        out.clear();
+        out.extend_from_slice(luma);
+        return (w, h);
     }
     let dw = w / 2;
     let dh = h / 2;
-    let mut out = Vec::with_capacity((dw as u64 * dh as u64) as usize);
+    out.clear();
+    out.reserve((dw as u64 * dh as u64) as usize);
     for y in 0..dh {
         let row0 = &luma[((2 * y) as usize) * w as usize..((2 * y + 1) as usize) * w as usize];
         let row1 = &luma[((2 * y + 1) as usize) * w as usize..((2 * y + 2) as usize) * w as usize];
@@ -768,7 +803,7 @@ pub fn downscale_luma(luma: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
             out.push((sum / 4) as u8);
         }
     }
-    (out, dw, dh)
+    (dw, dh)
 }
 
 /// Cheap frame fingerprint: FNV-1a over every 4096th byte.

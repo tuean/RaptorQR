@@ -96,7 +96,10 @@ fn open_receiver_window(cx: &mut App) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(900.), px(560.)),
+                    // The default window is the smallest the UI is laid out for:
+                    // gpui's Metal layer keeps three drawables at the window's
+                    // pixel size, so every extra point costs three times over.
+                    size(px(640.), px(480.)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {

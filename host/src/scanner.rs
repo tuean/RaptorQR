@@ -189,6 +189,11 @@ pub struct Scanner {
     scope: Option<ScopeTag>,
     black_streak: u32,
     last_frame_black: bool,
+    /// Reused between ticks: a fresh plane per probe is what kept the
+    /// allocator holding several empty large blocks.
+    luma_buf: Vec<u8>,
+    crop_buf: Vec<u8>,
+    scaled_buf: Vec<u8>,
 }
 
 impl Scanner {
@@ -203,6 +208,9 @@ impl Scanner {
             scope: None,
             black_streak: 0,
             last_frame_black: false,
+            luma_buf: Vec::new(),
+            crop_buf: Vec::new(),
+            scaled_buf: Vec::new(),
         }
     }
 
@@ -358,24 +366,51 @@ impl Scanner {
             return None;
         }
 
-        let (full_luma, fw, fh) = frame.frame.to_luma()?;
-        let half = mode == Mode::Probe && scope.area() > PROBE_DOWNSCALE_ABOVE;
-        let (luma, lw, lh) = capture::luma_rect(&full_luma, fw, fh, &scope)?;
-        let (luma, lw, lh) = if half {
-            capture::downscale_luma(&luma, lw, lh)
+        let (fw, fh) = (frame.frame.w, frame.frame.h);
+        if frame.frame.to_luma_into(&mut self.luma_buf).is_none() {
+            return None;
+        }
+        let whole = scope == bounds;
+        let (cw, ch) = if whole {
+            (fw, fh)
         } else {
-            (luma, lw, lh)
+            capture::luma_rect_into(&self.luma_buf, fw, fh, &scope, &mut self.crop_buf)?
         };
-        self.note_brightness(mean_luma(&luma));
+        let half = mode == Mode::Probe && scope.area() > PROBE_DOWNSCALE_ABOVE;
+        let (sw, sh) = if half {
+            capture::downscale_luma_into(
+                if whole { &self.luma_buf } else { &self.crop_buf },
+                cw,
+                ch,
+                &mut self.scaled_buf,
+            )
+        } else {
+            (cw, ch)
+        };
+        let mean = {
+            let plane: &[u8] = if half {
+                &self.scaled_buf
+            } else if whole {
+                &self.luma_buf
+            } else {
+                &self.crop_buf
+            };
+            mean_luma(plane)
+        };
+        self.note_brightness(mean);
 
-        let mut symbols = scan_qrs(luma, lw, lh, !half);
+        let mut symbols = scan_qrs(
+            if half { &self.scaled_buf } else if whole { &self.luma_buf } else { &self.crop_buf },
+            sw,
+            sh,
+            !half,
+        );
         if symbols.is_empty() && half && self.full_retry_due(now) {
             // Half resolution is the cheap probe; a small QR may only resolve at
             // native size, so retry occasionally before giving up on the frame.
             self.last_full_retry = Some(now);
-            if let Some((luma, lw, lh)) = capture::luma_rect(&full_luma, fw, fh, &scope) {
-                symbols = scan_qrs(luma, lw, lh, true);
-            }
+            let full: &[u8] = if whole { &self.luma_buf } else { &self.crop_buf };
+            symbols = scan_qrs(full, cw, ch, true);
         }
         Some(symbols)
     }

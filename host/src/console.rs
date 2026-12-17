@@ -284,7 +284,7 @@ pub fn check_capture() {
             continue;
         }
 
-        let packets = scan_qrs(luma, w, h, true);
+        let packets = scan_qrs(&luma, w, h, true);
         total_qr += packets.len();
         println!("  QR codes decoded: {}", packets.len());
         for (i, packet) in packets.iter().enumerate() {
